@@ -7,22 +7,35 @@ import pandas as pd
 
 from DQN import DQN
 from DQN import Agent
+from set_rule_FW import set_rule_FW
 
-file_path = "V:/Homeworks/Y5S1/SYSC 4701/AttackDataset/CIC23/CSV/Backdoor_Malware/Backdoor_Malware.pcap.csv"
+file_path = "V:/Homeworks/Y5S1/SYSC 4701/AttackDataset/CIC23/CSV/Benign_Final/BenignTraffic.pcap.csv"
+"""
+Benign_Final/BenignTraffic.pcap.csv
+DDoS-RSTFINFLOOD/DDoS-RSTFINFlood.pcap.csv
+Recon-PortScan/Recon-PortScan.pcap.csv
+DDoS-ICMP_Fragmentation/DDoS-ICMP_Fragmentation.pcap.csv
+DDoS-ICMP_Flood/DDoS-ICMP_Flood.pcap.csv
+
+
+"""
 
 columns_selected = [
     "Header_Length", 
-    "Protocol Type", 
+    "Protocol Type", #https://www.iana.org/assignments/protocol-numbers
     "Time_To_Live", 
     "fin_flag_number", 
     "syn_flag_number", 
     "rst_flag_number", 
-    "ack_flag_number", 
-    "HTTP", 
-    "HTTPS", 
-    "DNS", 
+    "ack_flag_number",
+    "http",
+    "https",
+    "dns",  
     "TCP", 
-    "UDP"
+    "UDP", 
+    "avg",
+    "std",
+    "iat"
 ]
 """["header_length",
     "protocol_type",
@@ -68,23 +81,45 @@ columns_selected = [
 if __name__ == "__main__":
     # Load the dataset
     data = pd.read_csv(file_path)
-    #print(data.columns.tolist())
-    # Select the relevant columns
-    data_selected = data[columns_selected]
-
-    # Convert the DataFrame to a NumPy array
-    data_array = data_selected.to_numpy()
-
-    # Convert the NumPy array to a PyTorch tensor
-    data_tensor = T.tensor(data_array, dtype=T.float32)
-
-    # Initialize the DQN agent
-    input_dims = (data_tensor.shape[1],)  # Number of features in the input
-    n_actions = 2  # Allow or Drop
-    agent = Agent(gamma=0.99, epsilon=1.0, lr=0.001, input_dims=input_dims, batch_size=64, n_actions=n_actions)
-
-    # Example: Choose an action for the first packet in the dataset
-    observation = data_tensor[0].numpy()  # Get the first packet's features as a NumPy array
-    action = agent.choose_action(observation)
+    print(data.columns.tolist())
+    # Execute the simulation function to apply deterministic rules and evaluate flows
+    processed_data = set_rule_FW(data, default_policy="DROP")
+    print("--- Dropped Flows Detail ---")
+    dropped_flows = processed_data[processed_data["action"].str.contains("DROP")]
+    #"""
+    for index, row in dropped_flows.iterrows():
+        print(f"Flow {index}: Action = {row['action']} | Rule = {row['matched_rule']}")
+        # Print the data attributes/features for this dropped flow
+        print(row.to_dict())
+        print("-" * 40)
+    #    """
+    # Output the result distribution
+    print("Firewall Action Distribution:")
+    print(processed_data["action"].value_counts())
     
-    print("Selected Action for the first packet:", "Drop" if action == 1 else "Allow")
+    print("\nMatched Rules Breakdown:")
+    print(processed_data["matched_rule"].value_counts())
+
+"""
+if __name__ == "__main__":
+    # Load the dataset
+    data = pd.read_csv(file_path)
+    # Select the relevant columns
+    #data_selected = data[columns_selected]
+
+    # Process each row (flow) through the firewall rules function directly
+    results = []
+    for i in range(len(data)):
+        # Extract a single row dictionary or pass row data to your firewall rule evaluator
+        row = data.iloc[i]
+        
+        # Evaluate your deterministic firewall rules (e.g., using np.select or conditional logic)
+        # Assuming `evaluate_firewall_rules(row)` returns the decision string ("DROP", "ACCEPT", "SUS")
+        decision = evaluate_firewall_rules(row)
+        
+        results.append(decision)
+
+    # Add the processing results back to the original dataframe for analysis
+    data["Firewall_Decision"] = results
+    print(data["Firewall_Decision"].value_counts())
+    """
