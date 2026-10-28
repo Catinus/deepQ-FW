@@ -7,7 +7,7 @@ import pandas as pd
 
 
 class DQN(nn.Module):
-    def __init__(self, lr, input_dim, fc1_dim, fc2_dim, n_actions):
+    def __init__(self, lr, input_dim, fc1_dim, fc2_dim, n_actions, device=None):
         super(DQN, self).__init__()
         self.input_dim = input_dim
         self.fc1_dim = fc1_dim
@@ -20,7 +20,11 @@ class DQN(nn.Module):
         self.fc3 = nn.Linear(self.fc2_dim, self.n_actions)#output
         self.optimizer = optim.Adam(self.parameters(), lr=self.lr)
         self.loss = nn.MSELoss()
-        self.device = T.device('cuda:0' if T.cuda.is_available() else 'cpu')    #find gpu
+        if device is None:
+            device = 'cuda' if T.cuda.is_available() else 'cpu'
+        self.device = T.device(device)
+        if self.device.type == 'cuda' and not T.cuda.is_available():
+            raise RuntimeError("CUDA was requested but is not available in PyTorch.")
         self.to(self.device)
 
     def forward(self, state):
@@ -31,7 +35,7 @@ class DQN(nn.Module):
         return actions
 
 class Agent():
-    def __init__(self, gamma, epsilon, lr, input_dims, batch_size, n_actions, max_mem_size=100000, eps_end=0.01, eps_dec=5e-4):
+    def __init__(self, gamma, epsilon, lr, input_dims, batch_size, n_actions, max_mem_size=100000, eps_end=0.01, eps_dec=5e-4, device=None):
         self.gamma = gamma          #discount factor
         self.epsilon = epsilon      #decay rate for exploration
         self.eps_min = eps_end
@@ -50,7 +54,7 @@ class Agent():
         self.terminal_memory = np.zeros(self.mem_size, dtype=np.bool)
 
         self.Q_eval = DQN(self.lr, n_actions=n_actions, input_dim=input_dims,
-                          fc1_dim=256, fc2_dim=256)
+                          fc1_dim=256, fc2_dim=256, device=device)
 
     def store_transition(self, state, action, reward, state_, done):
         index = self.mem_cntr % self.mem_size #index to store the transition in a circular manner
@@ -64,7 +68,7 @@ class Agent():
 
     def choose_action(self, observation):
         if np.random.random() > self.epsilon: #exploitation
-            state = T.tensor([observation], dtype=T.float).to(self.Q_eval.device) #convert the observation to a tensor and send it to the device
+            state = T.as_tensor(observation, dtype=T.float32, device=self.Q_eval.device).reshape(1, -1)
             actions = self.Q_eval.forward(state) #pass the state through the Q-network to get the Q-values for each action
             action = T.argmax(actions).item() #choose the action with the highest Q-value
         else: #explore with random action
@@ -81,14 +85,14 @@ class Agent():
         max_mem = min(self.mem_cntr, self.mem_size) #get the maximum number of samples in the memory
         batch = np.random.choice(max_mem, self.batch_size, replace=False) #sample a batch of transitions from the memory
 
-        batch_index = np.arange(self.batch_size, dtype=np.int32)
+        batch_index = T.arange(self.batch_size, dtype=T.long, device=self.Q_eval.device)
 
-        state_batch = T.tensor(self.state_memory[batch]).to(self.Q_eval.device) #get the states from the sampled transitions
-        new_state_batch = T.tensor(self.new_state_memory[batch]).to(self.Q_eval.device) #get the next states from the sampled transitions
-        reward_batch = T.tensor(self.reward_memory[batch]).to(self.Q_eval.device) #get the rewards from the sampled transitions
-        terminal_batch = T.tensor(self.terminal_memory[batch]).to(self.Q_eval.device) #get the terminal flags from the sampled transitions
+        state_batch = T.as_tensor(self.state_memory[batch], dtype=T.float32, device=self.Q_eval.device) #get the states from the sampled transitions
+        new_state_batch = T.as_tensor(self.new_state_memory[batch], dtype=T.float32, device=self.Q_eval.device) #get the next states from the sampled transitions
+        reward_batch = T.as_tensor(self.reward_memory[batch], dtype=T.float32, device=self.Q_eval.device) #get the rewards from the sampled transitions
+        terminal_batch = T.as_tensor(self.terminal_memory[batch], dtype=T.bool, device=self.Q_eval.device) #get the terminal flags from the sampled transitions
         
-        action_batch = self.action_memory[batch] #get the actions from the sampled transitions
+        action_batch = T.as_tensor(self.action_memory[batch], dtype=T.long, device=self.Q_eval.device) #get the actions from the sampled transitions
 
         q_eval = self.Q_eval.forward(state_batch)[batch_index, action_batch] #get the Q-values for the actions taken in the sampled transitions
         q_next = self.Q_eval.forward(new_state_batch) #get the Q-values for the next states in the sampled transitions
