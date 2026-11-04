@@ -35,7 +35,7 @@ class DQN(nn.Module):
         return actions
 
 class Agent():
-    def __init__(self, gamma, epsilon, lr, input_dims, batch_size, n_actions, max_mem_size=100000, eps_end=0.01, eps_dec=5e-4, device=None):
+    def __init__(self, gamma, epsilon, lr, input_dims, batch_size, n_actions, max_mem_size=100000, eps_end=0.01, eps_dec=5e-4, replace_target_interval=100, device=None):
         self.gamma = gamma          #discount factor
         self.epsilon = epsilon      #decay rate for exploration
         self.eps_min = eps_end
@@ -55,6 +55,12 @@ class Agent():
 
         self.Q_eval = DQN(self.lr, n_actions=n_actions, input_dim=input_dims,
                           fc1_dim=256, fc2_dim=256, device=device)
+        self.Q_target = DQN(self.lr, n_actions=n_actions, input_dim=input_dims,
+                            fc1_dim=256, fc2_dim=256, device=self.Q_eval.device)
+        self.Q_target.load_state_dict(self.Q_eval.state_dict())
+        self.Q_target.eval()
+        self.replace_target_interval = replace_target_interval
+        self.learn_step_counter = 0
 
     def store_transition(self, state, action, reward, state_, done):
         index = self.mem_cntr % self.mem_size #index to store the transition in a circular manner
@@ -95,14 +101,18 @@ class Agent():
         action_batch = T.as_tensor(self.action_memory[batch], dtype=T.long, device=self.Q_eval.device) #get the actions from the sampled transitions
 
         q_eval = self.Q_eval.forward(state_batch)[batch_index, action_batch] #get the Q-values for the actions taken in the sampled transitions
-        q_next = self.Q_eval.forward(new_state_batch) #get the Q-values for the next states in the sampled transitions
-        q_next[terminal_batch] = 0.0 #set the Q-values for terminal states to 0
+        with T.no_grad():
+            q_next = self.Q_target.forward(new_state_batch) #get stable target Q-values for the next states
+            q_next[terminal_batch] = 0.0 #set the Q-values for terminal states to 0
 
         q_target = reward_batch + self.gamma * T.max(q_next, dim=1)[0] #calculate the target Q-values using the Bellman equation, max returns value and index, we only need the value, so we use [0] to get the first element of the tuple
 
         loss = self.Q_eval.loss(q_target, q_eval).to(self.Q_eval.device) #calculate the loss between target and predicted Q-values
         loss.backward() #backpropagate the loss
         self.Q_eval.optimizer.step() #update the weights of the Q-network
+        self.learn_step_counter += 1
+        if self.learn_step_counter % self.replace_target_interval == 0:
+            self.Q_target.load_state_dict(self.Q_eval.state_dict())
 
         self.epsilon = self.epsilon - self.eps_dec if self.epsilon > self.eps_min else self.eps_min #epsilon decrement
 

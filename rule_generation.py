@@ -1,8 +1,15 @@
-"""Train a DQN on CICIoT2023 flows and emit decisions and static rules."""
-"""I have became way too lazy to let a agent write an agent to give firewall rules to pass suspicious packets to an agent"""
+"""Train a DQN on CICIoT2023 flows and emit static firewall decisions.
 
+The script learns flow-level action preferences, then converts those preferences
+into ordered threshold rules. The static rules—not the DQN at inference time—
+are the authoritative firewall policy written to the output table.
+"""
+
+# Standard library imports provide command-line parsing, random seeding, paths,
+# and timestamped output-directory creation.
 import argparse
 import secrets
+import sqlite3
 import time
 from pathlib import Path
 from typing import Optional
@@ -11,27 +18,31 @@ import numpy as np
 import pandas as pd
 import torch as T
 
+# DQN provides the state encoder, replay memory, action selection, and learning.
 from DQN import Agent
 
 
+# Numeric and textual benign labels are normalized into the same binary class.
 BENIGN_LABELS = {"0", "false"}
-EXCLUDED_FEATURES = {"number"}
+EXCLUDED_FEATURES = {"number", "id"}
 ACTION_NAMES = {0: "ACCEPT", 1: "DROP", 2: "INSPECT"}
+SOURCE_CATEGORY_COLUMN = "__cic23_source_category"
+SOURCE_DATASET_COLUMN = "__cic23_source_dataset"
 PARQUET_SUFFIXES = {".parquet", ".pq"}
-DATASET_SUFFIXES = {".csv", *PARQUET_SUFFIXES}
+DATASET_SUFFIXES = {".csv", *PARQUET_SUFFIXES, ".sqlite3", ".sqlite", ".db"}
 
 # Central reward and penalty configuration. Keep all scoring values here so
 # flow training and generated static rules use the same policy.
-CORRECT_ATTACK_DROP_REWARD = 13.0
+CORRECT_ATTACK_DROP_REWARD = 30.0
 CORRECT_BENIGN_ACCEPT_REWARD = 19.0
-ATTACK_INSPECT_REWARD = -1.0
-BENIGN_INSPECT_REWARD = -3.0
-BENIGN_DROP_PENALTY = 1000.0
-ATTACK_ACCEPT_PENALTY = 1900.0
+ATTACK_INSPECT_REWARD = -3.0
+BENIGN_INSPECT_REWARD = 1.0
+BENIGN_DROP_PENALTY = 4000.0
+ATTACK_ACCEPT_PENALTY = 5000.0
 BENIGN_INSPECTION_PENALTY = 0.0
 ATTACK_INSPECTION_PENALTY = 0.0
-RULE_PENALTY = 100.0
-INSPECTION_UNCERTAINTY_REWARD = 0.5
+RULE_PENALTY = 50.0
+INSPECTION_UNCERTAINTY_REWARD = 1.5
 INSPECTION_MINORITY_FRACTION = 0.30
 INSPECTION_MAX_CLASS_FRACTION = 0.70
 INSPECTION_MIN_MATCHES = 5000
@@ -42,9 +53,13 @@ def _is_uncertain_region(
     benign_fraction: float,
     matched_count: int,
 ) -> bool:
+    # Do not inspect tiny regions, where sampling noise can dominate the
+    # class difference and create unstable firewall exceptions.
     if matched_count < INSPECTION_MIN_MATCHES:
         return False
 
+    # Measure distance from 50/50 in both directions so the same balance rule
+    # applies to either benign-majority or attack-majority regions.
     minority_fraction = min(benign_fraction, 1.0 - benign_fraction)
     majority_fraction = max(benign_fraction, 1.0 - benign_fraction)
     return (
@@ -53,21 +68,102 @@ def _is_uncertain_region(
     )
 
 
+def _read_sqlite_dataset(
+    path: Path,
+    max_rows: Optional[int] = None,
+    seed: int = 42,
+    source_dataset: Optional[str] = None,
+    category: Optional[str] = None,
+) -> pd.DataFrame:
+    """Randomly read rows filtered by source dataset and/or category."""
+    predicates: list[str] = []
+    parameters: list[object] = []
+    if source_dataset:
+        predicates.append("LOWER(__cic23_source_dataset) = LOWER(?)")
+        parameters.append(source_dataset)
+    if category:
+        predicates.append("LOWER(__cic23_source_category) LIKE LOWER(?)")
+        parameters.append(f"%{category}%")
+
+    where = f" WHERE {' AND '.join(predicates)}" if predicates else ""
+    query = f"SELECT * FROM flows{where}"
+    if max_rows is None:
+        with sqlite3.connect(path) as connection:
+            return pd.read_sql_query(query, connection, params=parameters)
+
+    # Use the primary-key index for bounded random lookups instead of scanning
+    # every matching flow with SQL modulo arithmetic or Python row iteration.
+    with sqlite3.connect(path) as connection:
+        connection.execute("PRAGMA query_only=ON")
+        connection.execute("PRAGMA temp_store=MEMORY")
+        connection.execute("PRAGMA cache_size=-65536")
+        connection.execute("PRAGMA mmap_size=1073741824")
+        column_frame = pd.read_sql_query(
+            f"SELECT * FROM flows{where} LIMIT 0",
+            connection,
+            params=parameters,
+        )
+        # Exact dataset/category combinations are maintained by the converter,
+        # so use that tiny summary table instead of recounting millions of rows.
+        count_row = None
+        if source_dataset and category and "%" not in category:
+            count_row = connection.execute(
+                "SELECT rows FROM dataset_summary "
+                "WHERE LOWER(dataset)=LOWER(?) AND LOWER(category)=LOWER(?)",
+                (source_dataset, category),
+            ).fetchone()
+        count = count_row[0] if count_row else connection.execute(
+            f"SELECT COUNT(*) FROM flows{where}", parameters
+        ).fetchone()[0]
+        if count == 0:
+            return pd.DataFrame(columns=column_frame.columns)
+        if max_rows >= count:
+            return pd.read_sql_query(query, connection, params=parameters)
+
+        rng = np.random.default_rng(seed)
+        wanted = min(max_rows, count)
+        stride = max(1, count // wanted)
+        residue = int(rng.integers(0, stride))
+
+        # A single indexed-filter pass is much cheaper than thousands of
+        # overlapping random-ID probes. Modulo spacing represents the full
+        # filtered population while still producing a reproducible sample.
+        sampled_query = (
+            f"SELECT * FROM flows{where}{' AND ' if where else ' WHERE '}"
+            "id % ? = ? LIMIT ?"
+        )
+        frame = pd.read_sql_query(
+            sampled_query,
+            connection,
+            params=[*parameters, stride, residue, wanted],
+        )
+        if len(frame) < wanted:
+            return frame
+        return frame.iloc[:wanted].copy()
+
+
 def _read_dataset(
     path: Path,
     max_rows: Optional[int] = None,
     seed: int = 42,
+    source_dataset: Optional[str] = None,
+    category: Optional[str] = None,
 ) -> pd.DataFrame:
     """Read a dataset, randomly sampling up to max_rows from CSV files."""
     suffix = path.suffix.lower()
     if suffix == ".csv":
+        # Without a row limit, importing the complete CSV avoids all sampling logic.
         if max_rows is None:
             return pd.read_csv(path)
 
+        # Reservoir sampling keeps memory bounded while giving every input row
+        # an equal chance of being retained when max_rows is smaller than the file.
         rng = np.random.default_rng(seed)
         reservoir: list[tuple[object, ...]] = []
         columns: Optional[list[str]] = None
         rows_seen = 0
+        # Streaming chunks prevent loading the complete CSV solely to choose
+        # a random subset. This is important for large CICIoT exports.
         for chunk in pd.read_csv(path, chunksize=65_536):
             if columns is None:
                 columns = [str(column) for column in chunk.columns]
@@ -80,9 +176,21 @@ def _read_dataset(
                     if replacement < max_rows:
                         reservoir[replacement] = row
         return pd.DataFrame(reservoir, columns=columns)
-    if suffix not in PARQUET_SUFFIXES:
-        raise ValueError("Dataset files must use the .csv, .parquet, or .pq extension.")
+    if suffix in {".sqlite3", ".sqlite", ".db"}:
+        data = _read_sqlite_dataset(
+            path,
+            max_rows=max_rows,
+            seed=seed,
+            source_dataset=source_dataset,
+            category=category,
+        )
+        return _prepare_sqlite_labels(data)
 
+    # Reject unsupported formats before attempting format-specific dependencies.
+    if suffix not in PARQUET_SUFFIXES:
+        raise ValueError("Dataset files must be CSV, Parquet, or SQLite.")
+
+    # PyArrow is loaded lazily because CSV-only users should not need to install it.
     try:
         import pyarrow.parquet as parquet
     except ImportError as error:
@@ -111,6 +219,7 @@ def _read_dataset(
 
 def _find_latest_rule_table(dataset: Path) -> Optional[Path]:
     """Return the newest static rule table next to a dataset."""
+    # Recursive lookup permits timestamped output directories from earlier runs.
     candidates = [
         path
         for path in dataset.parent.rglob("*static_rules*")
@@ -139,22 +248,63 @@ def _write_dataset(data: pd.DataFrame, path: Path) -> None:
 
 def _find_label_column(data: pd.DataFrame) -> str:
     """Find a common CICIoT2023 target-column name."""
-    label_names = {"label", "class", "target", "attack"}
+    label_names = {"label", "class", "target", "attack", "attack_type"}
     for column in data.columns:
         if str(column).strip().lower().replace(" ", "_") in label_names:
             return column
     raise ValueError(
-        "The dataset must contain a target column named label, class, target, or attack."
+        "The dataset must contain a target column named label, class, target, attack, or attack_type."
     )
+
+
+def _prepare_sqlite_labels(data: pd.DataFrame) -> pd.DataFrame:
+    """Resolve SQLite labels while preserving explicit flow labels as authoritative."""
+    data = data.copy()
+    try:
+        label_column = _find_label_column(data)
+    except ValueError:
+        label_column = "Label"
+        categories = data[SOURCE_CATEGORY_COLUMN].astype("string") if SOURCE_CATEGORY_COLUMN in data else pd.Series("unknown", index=data.index, dtype="string")
+        normalized = categories.fillna("unknown").str.strip().str.lower()
+        benign = normalized.str.contains("benign", regex=False) | normalized.str.contains("normal", regex=False)
+        known_attack = ~(benign | normalized.isin(["root", "unknown", "merged"]))
+        if (benign | known_attack).all():
+            data[label_column] = benign.map({True: 0, False: "Malicious"})
+        else:
+            raise ValueError(
+                "No label column is available and the category cannot identify "
+                "these rows. Use an explicit full-dataset --additional-label or "
+                "select another category."
+            )
+        return data
+
+    # A real null label in a merged file is resolved from category only when it
+    # is unambiguous; database values and source CSV labels always take priority.
+    null_labels = data[label_column].isna()
+    if null_labels.any():
+        normalized = data[SOURCE_CATEGORY_COLUMN].astype("string").fillna("unknown").str.lower()
+        benign_categories = normalized.str.contains("benign", regex=False) | normalized.str.contains("normal", regex=False)
+        attack_categories = ~benign_categories & ~normalized.isin(["root", "unknown", "merged"])
+        if not (benign_categories[null_labels] | attack_categories[null_labels]).all():
+            raise ValueError("Some rows have null labels and ambiguous source categories.")
+        resolved = pd.Series(data[label_column], index=data.index, dtype="object")
+        resolved.loc[null_labels & benign_categories] = 0
+        resolved.loc[null_labels & attack_categories] = "Malicious"
+        data[label_column] = resolved
+    return data
+
+
+BENIGN_LABELS.add("benign")
 
 
 def _malicious_labels(labels: pd.Series) -> np.ndarray:
     """Map CICIoT labels to 0 for benign and 1 for malicious traffic."""
     numeric = pd.to_numeric(labels, errors="coerce")
+    # Numeric 0 is benign; nonzero values represent different attack families.
     if numeric.notna().all():
-        # CICIoT numeric labels conventionally use 0 for benign and nonzero for attacks.
         return (numeric.to_numpy() != 0).astype(np.int64)
 
+    # Text labels require normalization because source CSVs use inconsistent casing.
     normalized = labels.astype("string").str.strip().str.lower()
     if normalized.isna().any():
         raise ValueError("The dataset target column contains missing labels.")
@@ -164,6 +314,43 @@ def _malicious_labels(labels: pd.Series) -> np.ndarray:
         | normalized.str.startswith("normal")
     )
     return (~benign).to_numpy(dtype=np.int64)
+
+
+def _balanced_epoch_indices(labels: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+    """Interleave classes so each epoch does not insert one class as a long block."""
+    labels = np.asarray(labels, dtype=np.int64)
+    benign_indices = np.flatnonzero(labels == 0)
+    malicious_indices = np.flatnonzero(labels != 0)
+    rng.shuffle(benign_indices)
+    rng.shuffle(malicious_indices)
+
+    if len(benign_indices) == 0:
+        return malicious_indices
+    if len(malicious_indices) == 0:
+        return benign_indices
+
+    total_count = len(labels)
+    benign_count = len(benign_indices)
+
+    # Place benign rows according to cumulative class frequency. This uses
+    # every row exactly once and avoids long Python loops while distributing
+    # both classes proportionally across the epoch.
+    cumulative_before = np.floor(
+        np.arange(total_count, dtype=np.float64) * benign_count / total_count
+    ).astype(np.int64)
+    cumulative_after = np.floor(
+        (np.arange(total_count, dtype=np.float64) + 1.0)
+        * benign_count
+        / total_count
+    ).astype(np.int64)
+    benign_slots = cumulative_after > cumulative_before
+    if benign_slots.sum() != benign_count:
+        benign_slots[:benign_count] = True
+
+    epoch_indices = np.empty(total_count, dtype=np.int64)
+    epoch_indices[benign_slots] = benign_indices
+    epoch_indices[~benign_slots] = malicious_indices
+    return epoch_indices
 
 
 def _action_counts(decisions: pd.DataFrame) -> dict[str, int]:
@@ -197,11 +384,14 @@ def _numeric_feature_frame(data: pd.DataFrame, label_column: str) -> pd.DataFram
     numeric_features: dict[str, pd.Series] = {}
 
     for column in data.columns:
+        # Labels and operational identifiers must never become learned firewall features.
         if column == label_column or str(column).strip().lower() in EXCLUDED_FEATURES:
             continue
         values = pd.to_numeric(data[column], errors="coerce").replace(
             [np.inf, -np.inf], np.nan
         )
+        if str(column).startswith("__cic23_"):
+            continue
         if values.notna().any():
             feature_columns.append(column)
             numeric_features[column] = values
@@ -210,6 +400,8 @@ def _numeric_feature_frame(data: pd.DataFrame, label_column: str) -> pd.DataFram
         raise ValueError("The dataset contains no numeric flow features.")
 
     feature_frame = pd.DataFrame(numeric_features, index=data.index)
+    # Median imputation preserves columns with missing values; a zero fallback
+    # handles columns whose entire imported population is unavailable.
     return feature_frame.fillna(feature_frame.median()).fillna(0.0)
 
 
@@ -217,10 +409,14 @@ def _standardize_features(feature_frame: pd.DataFrame) -> np.ndarray:
     """Convert numeric flow fields to finite, standardized DQN inputs."""
     features = feature_frame.to_numpy(dtype=np.float32)
 
+    # Zero mean and unit scale keep feature magnitudes from dominating DQN gradients.
     mean = features.mean(axis=0, dtype=np.float64)
     scale = features.std(axis=0, dtype=np.float64)
+    # Constant columns have no usable variance and must map to a stable scale of one.
     scale[scale == 0] = 1.0
     features = ((features - mean) / scale).astype(np.float32)
+    # A final finite-value guard protects training if the source contains
+    # undefined arithmetic results introduced before preprocessing.
     features = np.nan_to_num(features, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
     return features
 
@@ -241,11 +437,14 @@ def _build_rule_table(
     suggestions = np.asarray(agent_actions, dtype=np.int64)
     if suggestions.shape != labels.shape:
         raise ValueError("Agent suggestions must contain one action per flow.")
+    # Ordered coverage prevents one generated rule from masking smaller regions
+    # whose threshold predicates overlap in later greedy rule-selection rounds.
     covered = np.zeros(len(decisions), dtype=bool)
     rules: list[dict[str, object]] = []
     benign = labels == 0
 
     candidates: list[tuple[str, str, float]] = []
+    # Only unique midpoints between observed values can separate threshold regions.
     for column in features.columns:
         values = np.unique(features[column].to_numpy(dtype=np.float64))
         if len(values) < 2:
@@ -255,6 +454,8 @@ def _build_rule_table(
             # Bound search work for high-cardinality features while sampling their range.
             indices = np.linspace(0, len(boundaries) - 1, 64, dtype=int)
             boundaries = boundaries[np.unique(indices)]
+        # Create both directions because less-than and greater-than regions
+        # can describe materially different packet populations.
         candidates.extend(
             (column, operator, float(threshold))
             for threshold in boundaries
@@ -289,6 +490,8 @@ def _build_rule_table(
         best_gain = 0.0
         remaining = ~covered
 
+        # Every threshold candidate is scored against flows not already owned
+        # by a stronger rule in the ordered firewall table.
         for column, operator, threshold in candidates:
             values = features[column].to_numpy(dtype=np.float64)
             matched = (
@@ -314,6 +517,8 @@ def _build_rule_table(
 
             # Score each candidate by its labelled outcomes and charge for
             # adding a rule so narrow matches must justify their complexity.
+            # Rule gains intentionally use the same reward constants as DQN
+            # training so the static policy matches the learned objective.
             if action == 1:
                 gain = CORRECT_ATTACK_DROP_REWARD * np.count_nonzero(matched & ~benign)
                 gain -= BENIGN_DROP_PENALTY * np.count_nonzero(matched & benign)
@@ -338,6 +543,8 @@ def _build_rule_table(
                     benign_fraction = benign_count / matched_count
                     label_entropy_factor = 4.0 * benign_fraction * (1.0 - benign_fraction)
                     gain += INSPECTION_UNCERTAINTY_REWARD * label_entropy_factor * matched_count
+            # A rule must recover more reward than it costs to add; otherwise,
+            # repeated coarse thresholds would grow the policy indefinitely.
             gain -= rule_penalty
             if gain > best_gain:
                 best_gain = gain
@@ -356,7 +563,8 @@ def _build_rule_table(
         rules.append(best_rule)
         covered |= best_mask
 
-    # Explicit blocks precede inspection and allow rules; unmatched flows still drop.
+    # DROP precedes INSPECT and ACCEPT in the final ordered table so explicit
+    # blocks are fail-secure when regions overlap. Unmatched flows still drop.
     action_priority = {"DROP": 0, "INSPECT": 1, "ACCEPT": 2}
     rules.sort(key=lambda rule: action_priority[str(rule["action"])])
     for index, rule in enumerate(rules, start=1):
@@ -408,6 +616,8 @@ def _refine_generated_rules(
         if not matched.any():
             continue
 
+        # Refinement uses DQN action support as well as ground truth: this
+        # prevents retaining a broad rule unsupported by the learned policy.
         counts = np.bincount(suggestions[matched], minlength=len(ACTION_NAMES))
         benign_count = int(np.count_nonzero(matched & benign))
         malicious_count = int(np.count_nonzero(matched & ~benign))
@@ -428,6 +638,8 @@ def _refine_generated_rules(
         retained.append(modified)
         assigned |= matched
 
+    # Rebuild the action priority after refinement so overlapping matches
+    # retain deterministic DROP/INSPECT/ACCEPT ordering.
     retained.sort(key=lambda rule: {"DROP": 0, "INSPECT": 1, "ACCEPT": 2}[str(rule["action"])] )
     for index, rule in enumerate(retained, start=1):
         rule["rule_id"] = f"RULE_{index:06d}"
@@ -453,6 +665,8 @@ def _apply_rule_table(
     actions = np.full(len(features), ACTION_NAMES[1], dtype=object)
     matched_rules = np.full(len(features), "DEFAULT", dtype=object)
     assigned = np.zeros(len(features), dtype=bool)
+    # Rules are applied as an ordered firewall chain; later rules may only
+    # claim flows that have not already matched an earlier rule.
     for rule in rule_table.itertuples(index=False):
         if rule.match_type != "THRESHOLD":
             continue
@@ -510,6 +724,8 @@ def generate_rules(
     rule_features = _numeric_feature_frame(result, label_column)
     features = _standardize_features(rule_features)
 
+    # Fix NumPy and PyTorch seeds before replay sampling and network initialization
+    # so a fixed CLI seed reproduces the same model-training trajectory.
     np.random.seed(seed)
     T.manual_seed(seed)
     effective_batch_size = min(batch_size, len(features))
@@ -526,13 +742,16 @@ def generate_rules(
     )
     rng = np.random.default_rng(seed)
 
+    # Shuffle each epoch, then visit every standardized flow once per pass.
     for _ in range(epochs):
-        epoch_indices = rng.permutation(len(features))
-        for step, index in enumerate(epoch_indices, start=1):
+        epoch_indices = _balanced_epoch_indices(labels, rng)
+        for index in epoch_indices:
             state = features[index]
             action = agent.choose_action(state)
             is_malicious = bool(labels[index])
             expected_action = int(is_malicious)
+            # INSPECT is intermediate: class-specific base rewards penalize or
+            # permit uncertain packet handling without accepting or dropping it.
             if action == 2:
                 base_reward = (
                     ATTACK_INSPECT_REWARD
@@ -557,6 +776,8 @@ def generate_rules(
                 reward = -ATTACK_ACCEPT_PENALTY
 
             agent.store_transition(state, action, reward, state, True)
+            # Batch updates are cheaper than a network update for every flow,
+            # especially when replay memory is populated during large epochs.
             if agent.mem_cntr % effective_batch_size == 0:
                 agent.learn()
         agent.learn()
@@ -601,7 +822,7 @@ def main() -> None:
     parser.add_argument(
         "dataset",
         type=Path,
-        help="Path to a labelled CICIoT2023 CSV or Parquet file",
+        help="Path to a CICIoT2023 CSV, Parquet, or SQLite database",
     )
     parser.add_argument(
         "additional_dataset",
@@ -653,6 +874,22 @@ def main() -> None:
         choices=("benign", "malicious"),
         help="Override every row in the additional dataset as benign or malicious",
     )
+    parser.add_argument(
+        "--database-dataset",
+        help="Source database population to select, such as CSV or MERGED_CSV",
+    )
+    parser.add_argument(
+        "--database-category",
+        help="Database category filter, such as Benign_Final or DDoS",
+    )
+    parser.add_argument(
+        "--additional-database-dataset",
+        help="Source database population for the additional database input",
+    )
+    parser.add_argument(
+        "--additional-database-category",
+        help="Database category filter for the additional database input",
+    )
     parser.add_argument("--epochs", type=int, default=3, help="Training passes over the data")
     parser.add_argument("--batch-size", type=int, default=64, help="DQN replay batch size")
     parser.add_argument(
@@ -666,6 +903,8 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    # Random seeds improve reproducibility for debugging, while random-seed mode
+    # deliberately tests policy robustness across different reservoir samples.
     effective_seed = (
         secrets.randbelow(2**31 - 1)
         if args.random_seed
@@ -691,12 +930,13 @@ def main() -> None:
         if not dataset.is_file():
             parser.error(f"Dataset file does not exist: {dataset}")
         if dataset.suffix.lower() not in DATASET_SUFFIXES:
-            parser.error("Dataset files must use the .csv, .parquet, or .pq extension.")
-    if args.output is not None and args.output.suffix.lower() not in DATASET_SUFFIXES:
+            parser.error("Dataset files must use .csv, .parquet, .pq, .sqlite3, .sqlite, or .db.")
+    output_formats = {".csv", *PARQUET_SUFFIXES}
+    if args.output is not None and args.output.suffix.lower() not in output_formats:
         parser.error("Output files must use the .csv, .parquet, or .pq extension.")
     if (
         args.rules_output is not None
-        and args.rules_output.suffix.lower() not in DATASET_SUFFIXES
+        and args.rules_output.suffix.lower() not in output_formats
     ):
         parser.error("Rule table files must use the .csv, .parquet, or .pq extension.")
     if args.rules_input is not None:
@@ -705,14 +945,24 @@ def main() -> None:
         if args.rules_input.suffix.lower() not in DATASET_SUFFIXES:
             parser.error("Previous rule table must use .csv, .parquet, or .pq format.")
 
+    # Primary data is sampled independently from additional data so each input
+    # contributes reproducible, but intentionally different, random rows.
     data_frames = [
-        _read_dataset(args.dataset, max_rows=args.max_rows, seed=effective_seed)
+        _read_dataset(
+            args.dataset,
+            max_rows=args.max_rows,
+            seed=effective_seed,
+            source_dataset=args.database_dataset,
+            category=args.database_category,
+        )
     ]
     if additional_dataset is not None:
         additional_data = _read_dataset(
             additional_dataset,
             max_rows=args.additional_max_rows,
             seed=effective_seed + 1,
+            source_dataset=args.additional_database_dataset or args.database_dataset,
+            category=args.additional_database_category or args.database_category,
         )
         if args.additional_label is not None:
             try:
@@ -733,12 +983,16 @@ def main() -> None:
                         columns={additional_label_column: label_column}
                     )
 
+            # Full-dataset labeling is an explicit feature for a known benign or
+            # malicious corpus whose source may have no useful target column.
             additional_data = additional_data.copy()
             additional_data[label_column] = (
                 0 if args.additional_label == "benign" else "Malicious"
             )
 
         data_frames.append(additional_data)
+    # Concatenate source populations first, then shuffle them so ordered source
+    # boundaries cannot bias gradient and replay sampling.
     data = pd.concat(data_frames, ignore_index=True, sort=False)
     data = data.sample(frac=1, random_state=effective_seed).reset_index(drop=True)
 
@@ -749,6 +1003,8 @@ def main() -> None:
         f"total={len(data)}"
     )
 
+    # Explicit rule paths take priority; otherwise, the newest saved table in
+    # the dataset tree seeds the next continuous refinement run automatically.
     previous_rules_path = args.rules_input
     if previous_rules_path is None and not args.no_auto_rules:
         previous_rules_path = _find_latest_rule_table(args.dataset)
@@ -768,7 +1024,11 @@ def main() -> None:
         seed=effective_seed,
     )
     print(f"Run seed: {effective_seed}")
-    output_suffix = args.dataset.suffix.lower()
+    output_suffix = ".csv" if args.dataset.suffix.lower() in {".sqlite3", ".sqlite", ".db"} else args.dataset.suffix.lower()
+    # Timestamped directories preserve each run while explicit output paths can
+    # still override them for workflows that require stable filenames. SQLite is
+    # an input corpus, so default results are CSV rather than attempting to
+    # overwrite the source database.
     timestamp = time.strftime("%Y%m%d_%H%M%S")
     output_dir = args.dataset.parent / f"{args.dataset.stem}_{timestamp}"
     output_path = args.output or output_dir / (
