@@ -12,9 +12,9 @@ DATABASE_PATH = Path("CIC23/cic23.sqlite3")
 BENIGN_EXCLUDE = "Benign_Final"
 DATASET_EXCLUDE = ""
 BENIGN_CATEGORY = BENIGN_EXCLUDE
-DATASET_SAMPLE = 2000
-BENIGN_SAMPLE = DATASET_SAMPLE * 200
-RULESET_PATH = Path("CIC23/cic23_20261103_215629/cic23_static_rules.csv")
+DATASET_SAMPLE = 500
+BENIGN_SAMPLE_MULTIPLIER = 50
+RULESET_PATH = Path("CIC23/cic23_20261111_023610/cic23_static_rules.csv")
 
 
 def normalize_column_name(column: object) -> str:
@@ -148,13 +148,20 @@ def build_output_directory(
     database_path: Path,
     excluded_categories: list[str],
     timestamp: str,
+    included_categories: list[str] | None = None,
 ) -> Path:
-    exclusion_text = "-".join(
-        re.sub(r"[^A-Za-z0-9]+", "_", category).strip("_")
-        for category in excluded_categories
-    ) or "none"
+    if included_categories:
+        selection_text = "include_" + "-".join(
+            re.sub(r"[^A-Za-z0-9]+", "_", category).strip("_")
+            for category in included_categories
+        )
+    else:
+        selection_text = "exclude_" + "-".join(
+            re.sub(r"[^A-Za-z0-9]+", "_", category).strip("_")
+            for category in excluded_categories
+        )
     output_directory = database_path.parent / (
-        f"rule_filter_{timestamp}_exclude_{exclusion_text}"
+        f"rule_filter_{timestamp}_{selection_text}"
     )
     output_directory.mkdir(parents=True, exist_ok=True)
     return output_directory
@@ -166,11 +173,26 @@ def main() -> None:
     )
     parser.add_argument("--database", type=Path, default=DATABASE_PATH)
     parser.add_argument("--dataset-sample", type=int, default=DATASET_SAMPLE)
-    parser.add_argument("--benign-sample", type=int, default=BENIGN_SAMPLE)
+    parser.add_argument(
+        "--benign-sample",
+        type=int,
+        help="Absolute benign sample count; overrides --benign-sample-multiplier",
+    )
+    parser.add_argument(
+        "--benign-sample-multiplier",
+        type=float,
+        default=BENIGN_SAMPLE_MULTIPLIER,
+        help="Benign samples per sampled non-benign flow",
+    )
     parser.add_argument(
         "--dataset-exclude",
         default=DATASET_EXCLUDE,
         help="Additional categories to exclude, separated by commas or semicolons",
+    )
+    parser.add_argument(
+        "--dataset-include",
+        default="",
+        help="Override exclusions and include only these categories, separated by commas or semicolons",
     )
     parser.add_argument("--ruleset", type=Path, default=RULESET_PATH)
     parser.add_argument("--seed", type=int)
@@ -182,12 +204,20 @@ def main() -> None:
         parser.error(f"SQLite database does not exist: {database_path}")
     if not ruleset_path.is_file():
         parser.error(f"Static rules CSV does not exist: {ruleset_path}")
-    if args.dataset_sample < 0 or args.benign_sample < 0:
+    if (
+        args.dataset_sample < 0
+        or (args.benign_sample is not None and args.benign_sample < 0)
+        or args.benign_sample_multiplier < 0
+    ):
         parser.error("Dataset sample counts must be non-negative.")
 
     excluded_categories = list(dict.fromkeys(
         [BENIGN_EXCLUDE, *parse_categories(args.dataset_exclude)]
     ))
+    included_categories = parse_categories(args.dataset_include)
+    included_normalized = {
+        category.lower() for category in included_categories
+    }
     excluded_normalized = {
         category.lower() for category in excluded_categories
     }
@@ -195,33 +225,55 @@ def main() -> None:
 
     with sqlite3.connect(database_path) as connection:
         categories = get_categories(connection)
+        available_normalized = {
+            category.lower(): category for category in categories
+        }
+        missing_includes = [
+            category
+            for category in included_categories
+            if category.lower() not in available_normalized
+        ]
+        if missing_includes:
+            raise ValueError(
+                "Unknown included categories: " + ", ".join(missing_includes)
+            )
         sampled_frames: list[pd.DataFrame] = []
 
+        if included_categories:
+            malicious_categories = [
+                category
+                for category in categories
+                if category.lower() in included_normalized
+                and category.lower() != BENIGN_CATEGORY.lower()
+            ]
+        else:
+            malicious_categories = [
+                category
+                for category in categories
+                if category.lower() not in excluded_normalized
+                and category.lower() != BENIGN_CATEGORY.lower()
+            ]
+        for category in malicious_categories:
+            sampled = sample_category(connection, category, args.dataset_sample)
+            if not sampled.empty:
+                sampled_frames.append(sampled)
+
+        sampled_non_benign_count = sum(len(frame) for frame in sampled_frames)
+        benign_sample_size = (
+            args.benign_sample
+            if args.benign_sample is not None
+            else int(sampled_non_benign_count * args.benign_sample_multiplier)
+        )
         benign_categories = [
             category
             for category in categories
             if category.lower() == BENIGN_CATEGORY.lower()
         ]
         benign_category_counts = split_sample_counts(
-            len(benign_categories), args.benign_sample
+            len(benign_categories), benign_sample_size
         )
-        sampled_benign_frames = []
         for category, count in zip(benign_categories, benign_category_counts):
-            sampled_benign_frames.append(
-                sample_category(connection, category, count)
-            )
-        sampled_frames.extend(
-            frame for frame in sampled_benign_frames if not frame.empty
-        )
-
-        malicious_categories = [
-            category
-            for category in categories
-            if category.lower() not in excluded_normalized
-            and category.lower() != BENIGN_CATEGORY.lower()
-        ]
-        for category in malicious_categories:
-            sampled = sample_category(connection, category, args.dataset_sample)
+            sampled = sample_category(connection, category, count)
             if not sampled.empty:
                 sampled_frames.append(sampled)
 
@@ -237,7 +289,7 @@ def main() -> None:
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     output_directory = build_output_directory(
-        database_path, excluded_categories, timestamp
+        database_path, excluded_categories, timestamp, included_categories
     )
     output_path = output_directory / "cic23_firewall_rules.csv"
     sampled_flows.to_csv(output_path, index=False)

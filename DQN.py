@@ -82,6 +82,23 @@ class Agent():
 
         return action
 
+    def choose_actions(self, observations):
+        observations = np.asarray(observations, dtype=np.float32)
+        actions = np.empty(len(observations), dtype=np.int64)
+        explore = np.random.random(len(observations)) <= self.epsilon
+        actions[explore] = np.random.choice(self.action_space, size=np.count_nonzero(explore))
+
+        exploit = ~explore
+        if np.any(exploit):
+            with T.inference_mode():
+                states = T.as_tensor(
+                    observations[exploit],
+                    dtype=T.float32,
+                    device=self.Q_eval.device,
+                )
+                actions[exploit] = self.Q_eval(states).argmax(dim=1).cpu().numpy()
+        return actions.tolist()
+
     def learn(self):
         if self.mem_cntr < self.batch_size: #check if there are enough samples in the memory to perform learning
             return

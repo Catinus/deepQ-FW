@@ -11,6 +11,7 @@ import argparse
 import secrets
 import sqlite3
 import time
+import warnings
 from pathlib import Path
 from typing import Optional
 
@@ -33,18 +34,18 @@ DATASET_SUFFIXES = {".csv", *PARQUET_SUFFIXES, ".sqlite3", ".sqlite", ".db"}
 
 # Central reward and penalty configuration. Keep all scoring values here so
 # flow training and generated static rules use the same policy.
-CORRECT_ATTACK_DROP_REWARD = 30.0
-CORRECT_BENIGN_ACCEPT_REWARD = 19.0
-ATTACK_INSPECT_REWARD = -3.0
-BENIGN_INSPECT_REWARD = 1.0
-BENIGN_DROP_PENALTY = 4000.0
+CORRECT_ATTACK_DROP_REWARD = 50.0
+CORRECT_BENIGN_ACCEPT_REWARD = 27.0
+ATTACK_INSPECT_REWARD = 3.0
+BENIGN_INSPECT_REWARD = 2.5
+BENIGN_DROP_PENALTY = 4700.0
 ATTACK_ACCEPT_PENALTY = 5000.0
 BENIGN_INSPECTION_PENALTY = 0.0
 ATTACK_INSPECTION_PENALTY = 0.0
 RULE_PENALTY = 50.0
-INSPECTION_UNCERTAINTY_REWARD = 1.5
-INSPECTION_MINORITY_FRACTION = 0.30
-INSPECTION_MAX_CLASS_FRACTION = 0.70
+INSPECTION_UNCERTAINTY_REWARD = 1.0
+INSPECTION_MINORITY_FRACTION = 0.25
+INSPECTION_MAX_CLASS_FRACTION = 0.76
 INSPECTION_MIN_MATCHES = 5000
 MIN_RULE_MATCHES = 5000
 
@@ -148,6 +149,7 @@ def _read_dataset(
     seed: int = 42,
     source_dataset: Optional[str] = None,
     category: Optional[str] = None,
+    skip_ambiguous_sqlite_labels: bool = False,
 ) -> pd.DataFrame:
     """Read a dataset, randomly sampling up to max_rows from CSV files."""
     suffix = path.suffix.lower()
@@ -184,7 +186,9 @@ def _read_dataset(
             source_dataset=source_dataset,
             category=category,
         )
-        return _prepare_sqlite_labels(data)
+        return _prepare_sqlite_labels(
+            data, skip_ambiguous=skip_ambiguous_sqlite_labels
+        )
 
     # Reject unsupported formats before attempting format-specific dependencies.
     if suffix not in PARQUET_SUFFIXES:
@@ -257,36 +261,72 @@ def _find_label_column(data: pd.DataFrame) -> str:
     )
 
 
-def _prepare_sqlite_labels(data: pd.DataFrame) -> pd.DataFrame:
+def _prepare_sqlite_labels(
+    data: pd.DataFrame, *, skip_ambiguous: bool = False
+) -> pd.DataFrame:
     """Resolve SQLite labels while preserving explicit flow labels as authoritative."""
     data = data.copy()
     try:
         label_column = _find_label_column(data)
     except ValueError:
         label_column = "Label"
-        categories = data[SOURCE_CATEGORY_COLUMN].astype("string") if SOURCE_CATEGORY_COLUMN in data else pd.Series("unknown", index=data.index, dtype="string")
+        categories = (
+            data[SOURCE_CATEGORY_COLUMN].astype("string")
+            if SOURCE_CATEGORY_COLUMN in data
+            else pd.Series("unknown", index=data.index, dtype="string")
+        )
         normalized = categories.fillna("unknown").str.strip().str.lower()
         benign = normalized.str.contains("benign", regex=False) | normalized.str.contains("normal", regex=False)
         known_attack = ~(benign | normalized.isin(["root", "unknown", "merged"]))
-        if (benign | known_attack).all():
-            data[label_column] = benign.map({True: 0, False: "Malicious"})
-        else:
+        identifiable = benign | known_attack
+        ambiguous_count = int((~identifiable).sum())
+        if ambiguous_count and not skip_ambiguous:
             raise ValueError(
                 "No label column is available and the category cannot identify "
                 "these rows. Use an explicit full-dataset --additional-label or "
                 "select another category."
             )
+        if ambiguous_count:
+            warnings.warn(
+                f"Skipping {ambiguous_count} SQLite row(s) with no label and "
+                "ambiguous source categories.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            data = data.loc[identifiable].copy()
+            benign = benign.loc[identifiable]
+        data[label_column] = benign.map({True: 0, False: "Malicious"})
         return data
 
     # A real null label in a merged file is resolved from category only when it
     # is unambiguous; database values and source CSV labels always take priority.
     null_labels = data[label_column].isna()
     if null_labels.any():
-        normalized = data[SOURCE_CATEGORY_COLUMN].astype("string").fillna("unknown").str.lower()
+        categories = (
+            data[SOURCE_CATEGORY_COLUMN].astype("string")
+            if SOURCE_CATEGORY_COLUMN in data
+            else pd.Series("unknown", index=data.index, dtype="string")
+        )
+        normalized = categories.fillna("unknown").str.lower()
         benign_categories = normalized.str.contains("benign", regex=False) | normalized.str.contains("normal", regex=False)
         attack_categories = ~benign_categories & ~normalized.isin(["root", "unknown", "merged"])
-        if not (benign_categories[null_labels] | attack_categories[null_labels]).all():
+        identifiable = benign_categories | attack_categories
+        ambiguous = null_labels & ~identifiable
+        ambiguous_count = int(ambiguous.sum())
+        if ambiguous_count and not skip_ambiguous:
             raise ValueError("Some rows have null labels and ambiguous source categories.")
+        if ambiguous_count:
+            warnings.warn(
+                f"Skipping {ambiguous_count} SQLite row(s) with null labels and "
+                "ambiguous source categories.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            data = data.loc[~ambiguous].copy()
+            null_labels = data[label_column].isna()
+            normalized = normalized.loc[~ambiguous]
+            benign_categories = benign_categories.loc[~ambiguous]
+            attack_categories = attack_categories.loc[~ambiguous]
         resolved = pd.Series(data[label_column], index=data.index, dtype="object")
         resolved.loc[null_labels & benign_categories] = 0
         resolved.loc[null_labels & attack_categories] = "Malicious"
@@ -891,6 +931,12 @@ def main() -> None:
         help="Database category filter for the additional database input",
     )
     parser.add_argument("--epochs", type=int, default=3, help="Training passes over the data")
+    parser.add_argument(
+        "--rounds",
+        type=int,
+        default=1,
+        help="Number of independently randomized SQLite training rounds",
+    )
     parser.add_argument("--batch-size", type=int, default=64, help="DQN replay batch size")
     parser.add_argument(
         "--learning-rate", type=float, default=0.001, help="DQN optimizer learning rate"
@@ -915,6 +961,8 @@ def main() -> None:
         parser.error("--max-rows must be at least 1.")
     if args.additional_max_rows is not None and args.additional_max_rows < 1:
         parser.error("--additional-max-rows must be at least 1.")
+    if args.rounds < 1:
+        parser.error("--rounds must be at least 1.")
     if args.additional_dataset is not None and args.additional_dataset_option is not None:
         parser.error("Specify the additional dataset either positionally or with --additional-dataset, not both.")
 
@@ -954,6 +1002,7 @@ def main() -> None:
             seed=effective_seed,
             source_dataset=args.database_dataset,
             category=args.database_category,
+            skip_ambiguous_sqlite_labels=True,
         )
     ]
     if additional_dataset is not None:
@@ -996,6 +1045,52 @@ def main() -> None:
     data = pd.concat(data_frames, ignore_index=True, sort=False)
     data = data.sample(frac=1, random_state=effective_seed).reset_index(drop=True)
 
+    def sample_round(round_index: int) -> pd.DataFrame:
+        if round_index == 0:
+            return data
+
+        round_seed = effective_seed + round_index * 1_000_003
+        round_frames = [
+            _read_dataset(
+                args.dataset,
+                max_rows=args.max_rows,
+                seed=round_seed,
+                source_dataset=args.database_dataset,
+                category=args.database_category,
+                skip_ambiguous_sqlite_labels=True,
+            )
+        ]
+        if additional_dataset is not None:
+            round_additional = _read_dataset(
+                additional_dataset,
+                max_rows=args.additional_max_rows,
+                seed=round_seed + 1,
+                source_dataset=(
+                    args.additional_database_dataset or args.database_dataset
+                ),
+                category=args.additional_database_category or args.database_category,
+            )
+            if args.additional_label is not None:
+                label_column = _find_label_column(round_frames[0])
+                try:
+                    additional_label_column = _find_label_column(round_additional)
+                except ValueError:
+                    additional_label_column = label_column
+                if additional_label_column != label_column:
+                    round_additional = round_additional.rename(
+                        columns={additional_label_column: label_column}
+                    )
+                round_additional = round_additional.copy()
+                round_additional[label_column] = (
+                    0 if args.additional_label == "benign" else "Malicious"
+                )
+            round_frames.append(round_additional)
+
+        round_data = pd.concat(round_frames, ignore_index=True, sort=False)
+        return round_data.sample(
+            frac=1, random_state=round_seed
+        ).reset_index(drop=True)
+
     print(
         "Dataset rows: "
         f"primary={len(data_frames[0])}, "
@@ -1015,14 +1110,19 @@ def main() -> None:
         previous_rules.columns = previous_rules.columns.map(str.lower)
         print(f"Seeding rules from: {previous_rules_path}")
 
-    decisions, rule_table = generate_rules(
-        data,
-        previous_rules=previous_rules,
-        epochs=args.epochs,
-        batch_size=args.batch_size,
-        learning_rate=args.learning_rate,
-        seed=effective_seed,
-    )
+    for round_index in range(args.rounds):
+        print(f"\nTraining round {round_index + 1}/{args.rounds}")
+        round_data = sample_round(round_index)
+        print(f"Randomized round rows: {len(round_data)}")
+        decisions, rule_table = generate_rules(
+            round_data,
+            previous_rules=previous_rules,
+            epochs=args.epochs,
+            batch_size=args.batch_size,
+            learning_rate=args.learning_rate,
+            seed=effective_seed + round_index,
+        )
+        previous_rules = rule_table
     print(f"Run seed: {effective_seed}")
     output_suffix = ".csv" if args.dataset.suffix.lower() in {".sqlite3", ".sqlite", ".db"} else args.dataset.suffix.lower()
     # Timestamped directories preserve each run while explicit output paths can

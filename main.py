@@ -14,6 +14,11 @@ from DQN import DQN
 from DQN import Agent
 from set_rule_FW import set_rule_FW
 
+MALICIOUS_DROP_REWARD = 140.0
+MALICIOUS_ACCEPT_PENALTY = -10500.0
+BENIGN_ACCEPT_REWARD = 4.0
+BENIGN_DROP_PENALTY = -650.0
+
 file_path = "CIC23/rule_filter_20261104_153220_exclude_Benign_Final-Mirai_greeth_flood-DNS_Spoofing/cic23_firewall_rules.csv"
 """
 Benign_Final/BenignTraffic.pcap.csv
@@ -134,17 +139,41 @@ if __name__ == "__main__":
         action="store_true",
         help="Fine-tune the imported agent on the current firewall decisions",
     )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=4
+    )
+
+
     parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("--batch-size", type=int, default=4096)
+    parser.add_argument("--target-interval", type=int, default=500)
+    parser.add_argument(
+        "--wrong-flow-repeat",
+        type=int,
+        default=3,
+        help="Store each incorrectly actioned flow this many extra times per round",
+    )
     args = parser.parse_args()
     file_path = args.firewall_rules
     imported_agent_directory = args.agent.resolve() if args.agent else None
     if args.train_imported and not imported_agent_directory:
         parser.error("--train-imported requires --agent")
-
-    seed = secrets.randbelow(2**31 - 1)
+    if not args.seed:
+        seed = secrets.randbelow(2**31 - 1)
+    else:
+        seed = args.seed
     rounds = args.rounds
     if rounds < 1:
         parser.error("--rounds must be at least 1")
+    if args.wrong_flow_repeat < 0:
+        parser.error("--wrong-flow-repeat must be non-negative")
+    batch_size = args.batch_size
+    if batch_size < 1:
+        parser.error("--batch-size must be at least 1")
+    if args.target_interval < 1:
+        parser.error("--target-interval must be at least 1")
 
     # Load the dataset
     data = pd.read_csv(file_path)
@@ -231,12 +260,13 @@ if __name__ == "__main__":
     agent = Agent(
         gamma=0.99,
         epsilon=1.0,
-        lr=0.001,
+        lr=0.0003,
         input_dims=(states.shape[1],),
-        batch_size=min(64, len(states)),
+        batch_size=min(batch_size, len(states)),
         n_actions=2,
         max_mem_size=max(1000, len(states)),
         device="cuda" if T.cuda.is_available() else "cpu",
+        replace_target_interval=args.target_interval,
     )
 
     if imported_agent_directory:
@@ -244,22 +274,74 @@ if __name__ == "__main__":
             T.load(model_path, map_location=agent.Q_eval.device)
         )
         agent.Q_target.load_state_dict(agent.Q_eval.state_dict())
-        agent.epsilon = 0.1 if args.train_imported else 0.0
+        agent.epsilon = 0.25 if args.train_imported else 1.0
 
     if not imported_agent_directory or args.train_imported:
         rng = np.random.default_rng(seed)
+        wrong_flow_indices = np.empty(0, dtype=np.int64)
         for _ in range(rounds):
-            for index in rng.permutation(len(states)):
+            indices = rng.permutation(len(states))
+            for index, action in zip(indices, agent.choose_actions(states[indices])):
                 state = states[index]
-                action = agent.choose_action(state)
                 if malicious[index]:
-                    reward = 30.0 if action == 1 else -3900.0
+                    # Malicious flow: reward DROP; penalize every other action.
+                    reward = (
+                        MALICIOUS_DROP_REWARD
+                        if action == 1
+                        else MALICIOUS_ACCEPT_PENALTY
+                    )
                 else:
-                    reward = 19.0 if action == 0 else -1700.0
+                    # Benign flow: reward ACCEPT; penalize every other action.
+                    reward = (
+                        BENIGN_ACCEPT_REWARD
+                        if action == 0
+                        else BENIGN_DROP_PENALTY
+                    )
                 agent.store_transition(state, action, reward, state, True)
-                if agent.mem_cntr % agent.batch_size == 0:
-                    agent.learn()
-            agent.learn()
+
+            if args.wrong_flow_repeat and len(wrong_flow_indices):
+                wrong_actions = agent.choose_actions(states[wrong_flow_indices])
+                wrong_actions = np.asarray(wrong_actions, dtype=np.int64)
+                wrong_malicious = malicious[wrong_flow_indices]
+                wrong_rewards = np.empty(len(wrong_flow_indices), dtype=np.float64)
+                wrong_rewards[wrong_malicious] = np.where(
+                    wrong_actions[wrong_malicious] == 1,
+                    MALICIOUS_DROP_REWARD,
+                    MALICIOUS_ACCEPT_PENALTY,
+                )
+                wrong_rewards[~wrong_malicious] = np.where(
+                    wrong_actions[~wrong_malicious] == 0,
+                    BENIGN_ACCEPT_REWARD,
+                    BENIGN_DROP_PENALTY,
+                )
+                for wrong_index, wrong_action, wrong_reward in zip(
+                    wrong_flow_indices,
+                    wrong_actions,
+                    wrong_rewards,
+                ):
+                    state = states[wrong_index]
+                    for _ in range(args.wrong_flow_repeat):
+                        agent.store_transition(
+                            state,
+                            int(wrong_action),
+                            float(wrong_reward),
+                            state,
+                            True,
+                        )
+
+            training_steps = max(1, len(states) // batch_size)
+            for _ in range(training_steps):
+                agent.learn()
+
+            with T.no_grad():
+                state_tensor = T.as_tensor(
+                    states, dtype=T.float32, device=agent.Q_eval.device
+                )
+                round_actions = agent.Q_eval(state_tensor).argmax(dim=1).cpu().numpy()
+            wrong_flow_indices = np.flatnonzero(
+                (malicious & (round_actions == 0))
+                | (~malicious & (round_actions == 1))
+            )
 
     agent.Q_eval.eval()
     with T.no_grad():
@@ -281,6 +363,21 @@ if __name__ == "__main__":
             "Agent output count does not match the number of processed flows: "
             f"{len(agent_processed_rows)} != {len(states)}"
         )
+    wrongly_actioned_rows = agent_processed_rows[
+        (
+            (agent_processed_rows["ground_truth"] == "benign")
+            & (agent_processed_rows["secondary_action"] == "DROP")
+        )
+        | (
+            (agent_processed_rows["ground_truth"] == "malicious")
+            & (agent_processed_rows["secondary_action"] == "ACCEPT")
+        )
+    ].copy()
+    wrongly_actioned_rows["error_type"] = np.where(
+        wrongly_actioned_rows["ground_truth"] == "benign",
+        "benign drop",
+        "attack acceptance",
+    )
     display_columns = {
         actual: selected
         for actual, selected in zip(resolved_features, columns_selected)
@@ -341,6 +438,10 @@ if __name__ == "__main__":
     )
     agent_processed_rows.to_csv(
         agent_directory / "agent_actions.csv",
+        index=False,
+    )
+    wrongly_actioned_rows.to_csv(
+        agent_directory / "wrongly_actioned_flows.csv",
         index=False,
     )
     action_outcomes.to_csv(
