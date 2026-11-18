@@ -14,10 +14,10 @@ from DQN import DQN
 from DQN import Agent
 from set_rule_FW import set_rule_FW
 
-MALICIOUS_DROP_REWARD = 140.0
+MALICIOUS_DROP_REWARD = 240.0
 MALICIOUS_ACCEPT_PENALTY = -10500.0
 BENIGN_ACCEPT_REWARD = 4.0
-BENIGN_DROP_PENALTY = -650.0
+BENIGN_DROP_PENALTY = -350.0
 
 file_path = "CIC23/rule_filter_20261104_153220_exclude_Benign_Final-Mirai_greeth_flood-DNS_Spoofing/cic23_firewall_rules.csv"
 """
