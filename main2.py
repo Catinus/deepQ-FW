@@ -239,6 +239,7 @@ if __name__ == "__main__":
         fc2_dim=256,
         n_actions=2,
         device="cuda" if T.cuda.is_available() else "cpu",
+        #device="cpu"
     )
     model.load_state_dict(T.load(model_path, map_location=model.device))
     model.eval()

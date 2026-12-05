@@ -111,18 +111,22 @@ class Agent():
         batch_index = T.arange(self.batch_size, dtype=T.long, device=self.Q_eval.device)
 
         state_batch = T.as_tensor(self.state_memory[batch], dtype=T.float32, device=self.Q_eval.device) #get the states from the sampled transitions
-        new_state_batch = T.as_tensor(self.new_state_memory[batch], dtype=T.float32, device=self.Q_eval.device) #get the next states from the sampled transitions
         reward_batch = T.as_tensor(self.reward_memory[batch], dtype=T.float32, device=self.Q_eval.device) #get the rewards from the sampled transitions
-        terminal_batch = T.as_tensor(self.terminal_memory[batch], dtype=T.bool, device=self.Q_eval.device) #get the terminal flags from the sampled transitions
-        
+        terminal_flags = self.terminal_memory[batch]
         action_batch = T.as_tensor(self.action_memory[batch], dtype=T.long, device=self.Q_eval.device) #get the actions from the sampled transitions
 
         q_eval = self.Q_eval.forward(state_batch)[batch_index, action_batch] #get the Q-values for the actions taken in the sampled transitions
-        with T.no_grad():
-            q_next = self.Q_target.forward(new_state_batch) #get stable target Q-values for the next states
-            q_next[terminal_batch] = 0.0 #set the Q-values for terminal states to 0
+        if terminal_flags.all():
+            # Terminal samples have no bootstrap value, so skip the target-network pass.
+            q_target = reward_batch
+        else:
+            new_state_batch = T.as_tensor(self.new_state_memory[batch], dtype=T.float32, device=self.Q_eval.device)
+            terminal_batch = T.as_tensor(terminal_flags, dtype=T.bool, device=self.Q_eval.device)
+            with T.no_grad():
+                q_next = self.Q_target.forward(new_state_batch) #get stable target Q-values for the next states
+                q_next[terminal_batch] = 0.0 #set the Q-values for terminal states to 0
 
-        q_target = reward_batch + self.gamma * T.max(q_next, dim=1)[0] #calculate the target Q-values using the Bellman equation, max returns value and index, we only need the value, so we use [0] to get the first element of the tuple
+            q_target = reward_batch + self.gamma * T.max(q_next, dim=1)[0] #calculate the target Q-values using the Bellman equation, max returns value and index, we only need the value, so we use [0] to get the first element of the tuple
 
         loss = self.Q_eval.loss(q_target, q_eval).to(self.Q_eval.device) #calculate the loss between target and predicted Q-values
         loss.backward() #backpropagate the loss

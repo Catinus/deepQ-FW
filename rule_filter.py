@@ -13,8 +13,8 @@ BENIGN_EXCLUDE = "Benign_Final"
 DATASET_EXCLUDE = ""
 BENIGN_CATEGORY = BENIGN_EXCLUDE
 DATASET_SAMPLE = 500
-BENIGN_SAMPLE_MULTIPLIER = 30
-RULESET_PATH = Path("CIC23/cic23_20261111_023610/cic23_static_rules.csv")
+BENIGN_SAMPLE_MULTIPLIER = 50
+RULESET_PATH = Path("CIC23/cic23_20261202_234343/cic23_static_rules.csv")
 
 
 def normalize_column_name(column: object) -> str:

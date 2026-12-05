@@ -15,7 +15,7 @@ from DQN import Agent
 from set_rule_FW import set_rule_FW
 
 MALICIOUS_DROP_REWARD = 240.0
-MALICIOUS_ACCEPT_PENALTY = -10500.0
+MALICIOUS_ACCEPT_PENALTY = -8000.0
 BENIGN_ACCEPT_REWARD = 4.0
 BENIGN_DROP_PENALTY = -350.0
 
@@ -147,7 +147,7 @@ if __name__ == "__main__":
 
 
     parser.add_argument("--rounds", type=int, default=3)
-    parser.add_argument("--batch-size", type=int, default=4096)
+    parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--target-interval", type=int, default=500)
     parser.add_argument(
         "--wrong-flow-repeat",
@@ -281,24 +281,6 @@ if __name__ == "__main__":
         wrong_flow_indices = np.empty(0, dtype=np.int64)
         for _ in range(rounds):
             indices = rng.permutation(len(states))
-            for index, action in zip(indices, agent.choose_actions(states[indices])):
-                state = states[index]
-                if malicious[index]:
-                    # Malicious flow: reward DROP; penalize every other action.
-                    reward = (
-                        MALICIOUS_DROP_REWARD
-                        if action == 1
-                        else MALICIOUS_ACCEPT_PENALTY
-                    )
-                else:
-                    # Benign flow: reward ACCEPT; penalize every other action.
-                    reward = (
-                        BENIGN_ACCEPT_REWARD
-                        if action == 0
-                        else BENIGN_DROP_PENALTY
-                    )
-                agent.store_transition(state, action, reward, state, True)
-
             if args.wrong_flow_repeat and len(wrong_flow_indices):
                 wrong_actions = agent.choose_actions(states[wrong_flow_indices])
                 wrong_actions = np.asarray(wrong_actions, dtype=np.int64)
@@ -329,9 +311,27 @@ if __name__ == "__main__":
                             True,
                         )
 
-            training_steps = max(1, len(states) // batch_size)
-            for _ in range(training_steps):
-                agent.learn()
+            for start in range(0, len(indices), batch_size):
+                batch_indices = indices[start : start + batch_size]
+                batch_actions = agent.choose_actions(states[batch_indices])
+                for index, action in zip(batch_indices, batch_actions):
+                    state = states[index]
+                    if malicious[index]:
+                        reward = (
+                            MALICIOUS_DROP_REWARD
+                            if action == 1
+                            else MALICIOUS_ACCEPT_PENALTY
+                        )
+                    else:
+                        reward = (
+                            BENIGN_ACCEPT_REWARD
+                            if action == 0
+                            else BENIGN_DROP_PENALTY
+                        )
+                    agent.store_transition(state, action, reward, state, True)
+
+                if agent.mem_cntr >= agent.batch_size:
+                    agent.learn()
 
             with T.no_grad():
                 state_tensor = T.as_tensor(
@@ -347,6 +347,36 @@ if __name__ == "__main__":
     with T.no_grad():
         state_tensor = T.as_tensor(states, dtype=T.float32, device=agent.Q_eval.device)
         decisions = agent.Q_eval(state_tensor).argmax(dim=1).cpu().tolist()
+
+    all_forwarded_features = data[resolved_features].rename(
+        columns={
+            actual: selected
+            for actual, selected in zip(resolved_features, columns_selected)
+        }
+    ).apply(pd.to_numeric, errors="coerce")
+    all_forwarded_features = all_forwarded_features.fillna(
+        forwarded_features.median(numeric_only=True)
+    ).fillna(0.0)
+    all_states = (
+        all_forwarded_features.to_numpy(dtype=np.float32)
+        - preprocessing_mean.astype(np.float32)
+    ) / preprocessing_std.astype(np.float32)
+    all_states = np.nan_to_num(all_states, copy=False)
+    all_decisions = []
+    with T.no_grad():
+        for start in range(0, len(all_states), 8192):
+            full_state_tensor = T.as_tensor(
+                all_states[start : start + 8192],
+                dtype=T.float32,
+                device=agent.Q_eval.device,
+            )
+            all_decisions.extend(
+                agent.Q_eval(full_state_tensor).argmax(dim=1).cpu().tolist()
+            )
+    firewall_rules_with_agent_actions = data.copy()
+    firewall_rules_with_agent_actions["agent_actions"] = [
+        "DROP" if action == 1 else "ACCEPT" for action in all_decisions
+    ]
 
     data_forward_final["secondary_action"] = [
         "DROP" if action == 1 else "ACCEPT" for action in decisions
@@ -436,6 +466,10 @@ if __name__ == "__main__":
         agent_directory / "secondary_action_report.csv",
         index=False,
     )
+    full_actions_path = (
+        agent_directory / "cic23_firewall_rules_with_agent_actions.csv"
+    )
+    firewall_rules_with_agent_actions.to_csv(full_actions_path, index=False)
     agent_processed_rows.to_csv(
         agent_directory / "agent_actions.csv",
         index=False,
@@ -451,6 +485,7 @@ if __name__ == "__main__":
     )
     print("\nAgent action outcomes:")
     print(action_outcomes.to_string(index=False, formatters={"rate": "{:.2%}".format}))
+    print(f"Saved all-flow agent decisions to: {full_actions_path}")
 
     T.save(
         agent.Q_eval.state_dict(),
